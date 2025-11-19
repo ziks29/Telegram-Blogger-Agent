@@ -1,0 +1,110 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"telegram-blogger-agent/agents"
+	"telegram-blogger-agent/config"
+
+	"google.golang.org/adk/agent"
+	"google.golang.org/adk/runner"
+	"google.golang.org/adk/session"
+	"google.golang.org/genai"
+)
+
+type GenerateRequest struct {
+	Topic    string `json:"topic"`
+	Language string `json:"language,omitempty"`
+}
+
+type GenerateResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+func main() {
+	cfg := config.Load()
+
+	if cfg.GoogleAPIKey == "" {
+		log.Fatal("GOOGLE_API_KEY is required")
+	}
+	if cfg.TelegramBotToken == "" {
+		log.Fatal("TELEGRAM_BOT_TOKEN is required")
+	}
+	if cfg.TelegramChatID == "" {
+		log.Fatal("TELEGRAM_CHAT_ID is required")
+	}
+
+	pipeline, err := agents.CreateBlogPipeline(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sessionService := session.InMemoryService()
+	runnerInstance, err := runner.New(runner.Config{
+		AppName:        "telegram-blogger-server",
+		Agent:          pipeline,
+		SessionService: sessionService,
+	})
+	if err != nil {
+		log.Fatalf("Failed to create runner: %v", err)
+	}
+
+	http.HandleFunc("/generate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req GenerateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request", http.StatusBadRequest)
+			return
+		}
+
+		if req.Topic == "" {
+			http.Error(w, "Topic is required", http.StatusBadRequest)
+			return
+		}
+
+		ctx := context.Background()
+		msg := genai.NewContentFromText(req.Topic, genai.RoleUser)
+
+		// Run the agent and consume events
+		hasError := false
+		var lastError error
+		for event, err := range runnerInstance.Run(ctx, "web_user", "web_session", msg, agent.RunConfig{}) {
+			if err != nil {
+				hasError = true
+				lastError = err
+				log.Printf("Error during execution: %v", err)
+				break
+			}
+			// Process event silently
+			_ = event
+		}
+
+		resp := GenerateResponse{Success: !hasError}
+		if hasError {
+			resp.Message = lastError.Error()
+			w.WriteHeader(http.StatusInternalServerError)
+		} else {
+			resp.Message = "Post generated and published!"
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	})
+
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+
+	log.Println("🚀 Server starting on :8080")
+	log.Println("📝 POST /generate - Generate and publish blog post")
+	log.Println("❤️  GET  /health   - Health check")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
